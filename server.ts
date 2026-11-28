@@ -3,10 +3,10 @@ import crypto from 'crypto';
 import express, { Request, Response } from 'express';
 import fs from 'fs';
 import multer from 'multer';
+import os from 'os';
 import path from 'path';
 import Razorpay from 'razorpay';
 import { asc, desc, eq, ilike, or, and, sql } from 'drizzle-orm';
-import { createServer as createViteServer } from 'vite';
 import { db } from './src/db/index.ts';
 import {
   admissions,
@@ -36,12 +36,23 @@ import {
 
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
+const isVercel = process.env.VERCEL === '1' || Boolean(process.env.VERCEL_ENV);
 
-const UPLOAD_ROOT = path.resolve(process.cwd(), 'uploads');
+const UPLOAD_ROOT = isVercel
+  ? path.resolve(os.tmpdir(), 'vedanta-uploads')
+  : path.resolve(process.cwd(), 'uploads');
 const DOCS_DIR = path.resolve(UPLOAD_ROOT, 'documents');
 const MEDIA_DIR = path.resolve(UPLOAD_ROOT, 'media');
-fs.mkdirSync(DOCS_DIR, { recursive: true });
-fs.mkdirSync(MEDIA_DIR, { recursive: true });
+
+function ensureUploadDirs() {
+  try {
+    fs.mkdirSync(DOCS_DIR, { recursive: true });
+    fs.mkdirSync(MEDIA_DIR, { recursive: true });
+  } catch (err) {
+    console.warn('Upload directory setup skipped:', err);
+  }
+}
+ensureUploadDirs();
 
 const ALLOWED_IMAGE_MIME = new Set([
   'image/jpeg',
@@ -67,7 +78,10 @@ function makeSafeFilename(originalName: string): string {
 
 const docUpload = multer({
   storage: multer.diskStorage({
-    destination: (_req, _file, cb) => cb(null, DOCS_DIR),
+    destination: (_req, _file, cb) => {
+      ensureUploadDirs();
+      cb(null, DOCS_DIR);
+    },
     filename: (_req, file, cb) => cb(null, makeSafeFilename(file.originalname)),
   }),
   limits: { fileSize: 5 * 1024 * 1024 },
@@ -81,7 +95,10 @@ const docUpload = multer({
 
 const mediaUpload = multer({
   storage: multer.diskStorage({
-    destination: (_req, _file, cb) => cb(null, MEDIA_DIR),
+    destination: (_req, _file, cb) => {
+      ensureUploadDirs();
+      cb(null, MEDIA_DIR);
+    },
     filename: (_req, file, cb) => cb(null, makeSafeFilename(file.originalname)),
   }),
   limits: { fileSize: 8 * 1024 * 1024 },
@@ -146,7 +163,7 @@ function csvCell(val: unknown): string {
   return s;
 }
 
-async function createServer() {
+export async function createApp() {
   const app = express();
   app.set('trust proxy', true);
 
@@ -2016,28 +2033,46 @@ async function createServer() {
   });
 
   // =========================================================================
-  // Vite Dev Middleware or Static Production Build
+  // Vite Dev Middleware or Static Production Build (skipped in Vercel serverless)
   // =========================================================================
-  if (!isProduction) {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+  if (!isVercel) {
+    if (!isProduction) {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distDir = path.resolve(process.cwd(), 'dist');
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Vedanta Academy Badarpur server listening on http://0.0.0.0:${PORT}`);
-  });
+  return app;
 }
 
-createServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+let cachedAppPromise: Promise<express.Express> | null = null;
+export function getApp(): Promise<express.Express> {
+  if (!cachedAppPromise) {
+    cachedAppPromise = createApp();
+  }
+  return cachedAppPromise;
+}
+
+if (!isVercel) {
+  getApp()
+    .then((app) => {
+      app.listen(PORT, '0.0.0.0', () => {
+        console.log(`Vedanta Academy Badarpur server listening on http://0.0.0.0:${PORT}`);
+      });
+    })
+    .catch((err) => {
+      console.error('Failed to start server:', err);
+      process.exit(1);
+    });
+}
+
